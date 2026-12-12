@@ -16,7 +16,7 @@ This produces two binaries in the project root:
 - `xtux` — X11 game client
 - `tux_serv` — dedicated headless server
 
-Build order is enforced: `src/common` (→ `xtuxlib.a`) → `src/ggz` → `src/client` → `src/server`.
+Build order is enforced: `src/common` (→ `xtuxlib.a`) → `src/client` → `src/server`.
 
 **Client dependencies:** X11, Xpm, libm. Headers are expected at `/usr/X11R6` (hardcoded in `src/client/Makefile`).
 
@@ -43,7 +43,6 @@ Key server flags: `-m MAP`, `-f FPS` (default 40), `-c MAX_CLIENTS` (default 8),
 src/common/   → xtuxlib.a — shared code (net, map, entity/weapon types, math, timing)
 src/client/   → xtux      — X11 rendering, input, menus, particles
 src/server/   → tux_serv  — authoritative game state, AI, physics, hit detection
-src/ggz/      → optional GGZ gaming platform integration
 data/         → maps, entity/weapon definitions, XPM tile/entity images
 ```
 

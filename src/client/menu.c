@@ -809,7 +809,7 @@ static void menu_play(int key)
 	    menu_select_map(XK_VoidSymbol);
 	    break;
 	case 3: /* Hostname */
-	    if( !client.with_ggz && ((buf = menu_read_text(x, y, 300, 27, SC_URL)) != NULL) ) {
+	    if( (buf = menu_read_text(x, y, 300, 27, SC_URL)) != NULL ) {
 		if( client.server_address )
 		    free(client.server_address);
 		client.server_address = buf;
@@ -818,7 +818,7 @@ static void menu_play(int key)
 		printf("Url = %s\n", client.server_address);
 	    break;
 	case 4: /* Port */
-	    if( !client.with_ggz && ((buf = menu_read_text(x, y, 300, 27, SC_NUM)) != NULL) )
+	    if( (buf = menu_read_text(x, y, 300, 27, SC_NUM)) != NULL )
 		client.port = atoi(buf);
 	    if( client.debug )
 		printf("Port = %d\n", client.port);

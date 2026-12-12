@@ -81,7 +81,6 @@ typedef struct {
     byte color2;
     byte dir; /* 0.255 degrees */
 
-    int with_ggz;
 } client_t;
 
 void game_close(void);

@@ -12,7 +12,6 @@ X11_PATH = /usr/X11R6
 
 TOPLEVEL_PATH = ../..
 COMMON_PATH = $(TOPLEVEL_PATH)/src/common
-GGZ_PATH= $(TOPLEVEL_PATH)/src/ggz/client
 
 # Programs used in building process
 MAKE = make
@@ -27,13 +26,11 @@ CFLAGS = -g -Wall -O2 -DDATADIR=\"$(DATADIR)\"
 # Paths to header files
 X11_INC = -I$(X11_PATH)/include
 COMMON_INC = -I$(COMMON_PATH)
-GGZ_INC = -I$(GGZ_PATH)
 
 # Libraries used in linking
 X11LIB = -L$(X11_PATH)/lib -lX11
 XPMLIB = -lXpm
 MATHLIB = -lm
-GGZLIB = $(GGZ_PATH)/libggz.a
 
 # Common libraries
 XTUXLIB = $(COMMON_PATH)/xtuxlib.a
@@ -48,10 +45,10 @@ clean:
 
 #Apps
 client: $(OBJECTS)
-	$(CC) -o $(BINARY) $(CFLAGS) $(OBJECTS) $(XTUXLIB) $(MATHLIB) $(X11LIB) $(XPMLIB) $(SOCKLIB) $(GGZLIB)
+	$(CC) -o $(BINARY) $(CFLAGS) $(OBJECTS) $(XTUXLIB) $(MATHLIB) $(X11LIB) $(XPMLIB) $(SOCKLIB)
 
 # OBJECTS
 .c.o:	client.h $*.c
-	$(CC) $(CFLAGS) -c $*.c $(COMMON_INC) $(X11_INC) $(GGZ_INC)
+	$(CC) $(CFLAGS) -c $*.c $(COMMON_INC) $(X11_INC)
 
 win.o: win.h

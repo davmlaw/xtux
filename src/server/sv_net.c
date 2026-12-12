@@ -19,7 +19,6 @@
 #include "sv_netmsg_send.h"
 #include "event.h"
 
-#include "xtuxggz.h"
 
 #ifndef INADDR_ANY
 #define INADDR_ANY      (0x00000000) 
@@ -54,28 +53,24 @@ short sv_net_init(short port)
 {
     struct sockaddr_in addr;
    
-    if( server.with_ggz ) {
-	sock = xtuxggz_giveme_sock();
-    } else {
-    	sock = net_init_socket();
-	memset((char*)&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = INADDR_ANY;
+    sock = net_init_socket();
+    memset((char*)&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
 
-	/* Edited 23 Jan 2003 now we only bind to desired port */
+    /* Edited 23 Jan 2003 now we only bind to desired port */
 
-	addr.sin_port = htons(port);
-	if (bind(sock, (struct sockaddr *) &addr, sizeof(addr)) < 0) {
-	    printf("Couldn't bind to port %d.\n", port);
-	    perror("bind");
-	    return -1;
-	}
+    addr.sin_port = htons(port);
+    if (bind(sock, (struct sockaddr *) &addr, sizeof(addr)) < 0) {
+	printf("Couldn't bind to port %d.\n", port);
+	perror("bind");
+	return -1;
+    }
 
-    	/* listen for new connections, allow BACKLOG pending */
-	if (listen(sock, BACKLOG) < 0) {
-	    perror("listen");
-	    return -1;
-	}
+    /* listen for new connections, allow BACKLOG pending */
+    if (listen(sock, BACKLOG) < 0) {
+	perror("listen");
+	return -1;
     }
 
     /* Set server socket to nonblocking */
@@ -317,15 +312,8 @@ static void sv_net_update(void)
     select(maxfd + 1, &read_fds, 0, 0, &tv);
 
     if( FD_ISSET(sock, &read_fds) ) {
-	if( server.with_ggz ) {
-	    if( xtuxggz_is_sock_set(&newsock) != 1 )
-		newsock=-1;
-	    else
-    		fprintf(stderr,"-----NEW PLAYER----\n");
-	} else {
-	    addrlen = sizeof(naddr);
-	    newsock = accept(sock,(struct sockaddr *)&naddr,(socklen_t *)&addrlen);
-	}
+	addrlen = sizeof(naddr);
+	newsock = accept(sock,(struct sockaddr *)&naddr,(socklen_t *)&addrlen);
 
 	if( newsock < 0 ) {
 	    perror("accept");

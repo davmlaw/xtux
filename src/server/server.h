@@ -19,5 +19,4 @@ typedef struct {
     int exit_when_empty;
     int quit;
     msec_t now;
-    int with_ggz;
 } server_t;
