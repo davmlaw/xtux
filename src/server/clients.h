@@ -8,6 +8,7 @@ typedef struct client_struct {
     entity *ent;
     shortpoint_t screenpos;
     int bad;
+    msec_t connect_time; /* When the connection was accepted */
     int id;
     int team; /* Not yet implemented */
     movemode_t movemode;

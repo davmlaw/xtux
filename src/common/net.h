@@ -34,7 +34,8 @@ typedef struct {
     int record_fd; /* Record data to this file */
     int incoming; /* Used in server to indicate incoming input */ 
     int fake; /* Set when not a real net connection */
-    char *remote_address;
+    int protocol_error; /* Set when malformed data was received */
+    char remote_address[256]; /* Our own copy: resolver results are static */
 } netconnection_t;
 
 typedef struct {

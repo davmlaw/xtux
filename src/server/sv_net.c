@@ -27,6 +27,10 @@
 #define BACKLOG 2  /* Amount of pending connections we allow on sock */
 /* Maximum times we will have read errors from a client before dropping them */
 #define MAX_BAD 64
+/* Connections that haven't joined yet, allowed on top of max_clients */
+#define MAX_PENDING 4
+/* Milliseconds a connection may take to send NETMSG_JOIN */
+#define JOIN_TIMEOUT (30 * M_SEC)
 
 extern server_t server;
 extern entity *root;
@@ -41,19 +45,22 @@ static int sock;
 
 static void sv_net_update(void);
 static void sv_net_update_statusbar(client_t *cl);
-static void sv_net_handle_client(client_t *cl);
+static int sv_net_handle_client(client_t *cl);
 static void sv_net_add_client(int fd);
 static int sv_net_handle_message(client_t *cl, netmsg msg);
-static void sv_net_add_client(int fd);
-static int sv_net_handle_message(client_t *cl, netmsg msg);
-static void sv_net_handle_client(client_t *cl);
 static void sv_net_update_clients_entity(client_t *cl);
 
 short sv_net_init(short port)
 {
     struct sockaddr_in addr;
    
+    int one = 1;
+
     sock = net_init_socket();
+    if( sock < 0 )
+	return -1;
+    /* Allow restarting the server straight away */
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     memset((char*)&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
@@ -92,9 +99,17 @@ void sv_net_get_client_input(void)
 	nc = cl->nc;
 	next = cl->next;
 	if( nc->incoming ) {
+	    nc->incoming = 0;
 	    if( (rfd = net_input_flush( cl->nc, NM_ALL )) > 0 ) {
-		sv_net_handle_client( cl );
-		nc->incoming = 0;
+		if( sv_net_handle_client( cl ) < 0 )
+		    continue; /* cl has been removed */
+		if( nc->protocol_error || cl->bad >= MAX_BAD ) {
+		    printf("Dropping \"%s\" (%s): malformed data\n",
+			   cl->name, nc->remote_address);
+		    sv_netmsg_send_rejection(nc, "Protocol error");
+		    sv_net_remove_client(cl);
+		    continue;
+		}
 	    } else if( rfd == 0 ) {
 		if( ++cl->bad >= MAX_BAD ) {
 		    sv_netmsg_send_rejection(cl->nc, "Too many read errors");
@@ -108,6 +123,11 @@ void sv_net_get_client_input(void)
 		sv_net_remove_client(cl);
 		continue;
 	    }
+	}
+	if( cl->status == CONNECTING && server.now - cl->connect_time > JOIN_TIMEOUT ) {
+	    sv_netmsg_send_rejection(nc, "Timed out waiting for join");
+	    sv_net_remove_client(cl);
+	    continue;
 	}
 	if( cl->status == ACTIVE )
 	    sv_net_update_clients_entity( cl );
@@ -244,25 +264,11 @@ void sv_net_tell_clients_to_changelevel(void)
 void sv_net_remove_client(client_t *cl)
 {
     char buf[TEXTMESSAGE_STRLEN];
+    int was_joined;
 
-    net_close_connection(cl->nc);
-    if( cl->status >= JOINING )
-	server.clients--;
-    snprintf(buf, TEXTMESSAGE_STRLEN, "%s disconnected (%d clients remain)",
-	     cl->name, server.clients);
-    sv_net_send_text_to_all(buf);
-
-    if( server.clients <= 0 && server.exit_when_empty ) {
-	printf("Closing Empty Server.\n");
-	server.quit = 1;
-    }
-
-    if( cl->ent ) {
-	entity_delete( cl->ent );
-    }
-
-    /* Make sure that root & Tail will still point at the
-       right spot after cl is deleted */
+    /* Unlink first, so nothing below can reach cl (or its connection)
+       through the client list. Make sure that root & Tail will still
+       point at the right spot after cl is deleted */
     if( cl_root == cl )
 	cl_root = cl->next;
     if( cl_tail == cl )
@@ -274,8 +280,28 @@ void sv_net_remove_client(client_t *cl)
     if( cl->next )
 	cl->next->prev = cl->prev;
 
-    free(cl);
+    net_close_connection(cl->nc);
+    cl->nc = NULL;
 
+    was_joined = cl->status >= JOINING;
+    if( was_joined ) {
+	server.clients--;
+	snprintf(buf, TEXTMESSAGE_STRLEN, "%s disconnected (%d clients remain)",
+		 cl->name, server.clients);
+	sv_net_send_text_to_all(buf);
+    } else
+	printf("Connection from %s closed before joining\n", cl->name);
+
+    if( was_joined && server.clients <= 0 && server.exit_when_empty ) {
+	printf("Closing Empty Server.\n");
+	server.quit = 1;
+    }
+
+    if( cl->ent ) {
+	entity_delete( cl->ent );
+    }
+
+    free(cl);
 
 }
 
@@ -289,6 +315,7 @@ static void sv_net_update(void)
     netconnection_t *nc;
     fd_set read_fds;
     int newsock;
+    int connections; /* Open client connections, joined or not */
     int maxfd; /* Highest fd + 1 needed for select() */
     int addrlen; /* addrlen is passed to accept() and is changed to be the
 		    length of the new address */
@@ -301,7 +328,9 @@ static void sv_net_update(void)
     maxfd = sock;
 
     /* The fd's change status when there is new client data to be read */
+    connections = 0;
     for( cl = cl_root ; cl != NULL ; cl = cl->next ) {
+	connections++;
 	FD_SET(cl->nc->fd, &read_fds);
 	if( cl->nc->fd > maxfd )
 	    maxfd = cl->nc->fd;
@@ -317,8 +346,12 @@ static void sv_net_update(void)
 
 	if( newsock < 0 ) {
 	    perror("accept");
+	} else if( newsock >= FD_SETSIZE ) {
+	    /* Can't select() on it, FD_SET() would overflow read_fds */
+	    close(newsock);
 	} else {
-	    if( server.clients < server.max_clients ) {
+	    if( server.clients < server.max_clients &&
+		connections < server.max_clients + MAX_PENDING ) {
 		fcntl( newsock, F_SETFL, O_NONBLOCK); /* Set to non blocking */
 		sv_net_add_client(newsock);
 	    } else { /* Too many clients, send rejection */
@@ -367,13 +400,17 @@ static void sv_net_update_statusbar(client_t *cl)
 }
 
 
-static void sv_net_handle_client(client_t *cl)
+/* Handle all buffered messages from cl.
+   Returns -1 if cl was removed (and freed), 0 otherwise */
+static int sv_net_handle_client(client_t *cl)
 {
     netmsg msg;
 
     while( (msg = net_next_message(cl->nc, NM_ALL)).type != NETMSG_NONE )
-	if( sv_net_handle_message(cl, msg) == NETMSG_QUIT )
-	    break; /* If we get a quit, the rest are irrelevant */
+	if( sv_net_handle_message(cl, msg) < 0 )
+	    return -1; /* Client has been removed */
+
+    return 0;
 
 }
 
@@ -485,6 +522,8 @@ static void sv_net_add_client(int fd)
     cl->bad = 0;
     cl->ent = NULL;
     cl->keypress = 0;
+    cl->frags = 0;
+    cl->connect_time = server.now;
 
     printf("Client joining from \"%s\"\n", nc->remote_address);
 
@@ -543,18 +582,20 @@ static int (*recv_message[NUM_NETMESSAGES])(client_t *,  netmsg) = {
 };
 
 
-/* Handle message and return the message type (-1 on error) */
+/* Handle message. Returns -1 if the client was removed, otherwise
+   the message type */
 static int sv_net_handle_message(client_t *cl, netmsg msg)
 {
 
     if( msg.type >= NUM_NETMESSAGES ) {
 	printf("sv_netmsg_recv: Unknown message type %d from %s!\n",
 	       msg.type, cl->name);
-	return -1;
+	cl->bad++;
+	return NETMSG_NONE;
     }
 
     if( recv_message[msg.type](cl, msg) < 0 )
-	return NETMSG_QUIT; /* Something went wrong */
+	return -1; /* Client has been removed */
     else
 	return msg.type;
 
