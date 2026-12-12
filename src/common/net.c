@@ -52,8 +52,8 @@ static struct {
     { DFNTOSTR( NETMSG_AWAY ),             sizeof(netmsg_away),             0}
 };
 
-static char *net_remote_address(int fd);
-static void net_mark_full_frame(netbuf_t *in, nm_frame_t nm);
+static void net_remote_address(int fd, char *buf, size_t len);
+static int net_mark_full_frame(netbuf_t *in, nm_frame_t nm);
 
 /* Returns fd initialised in socket(), -1 on error */
 int net_init_socket(void)
@@ -74,6 +74,9 @@ static void net_connection_reset(netconnection_t *nc)
     nc->input.size = 0;
     nc->input.pos = 0;
     nc->input.throughput = 0;
+    nc->input.frames = 0;
+    nc->input.start = 0;
+    nc->input.end = 0;
 
     nc->output.size = 0;
     nc->output.pos = 0;
@@ -103,7 +106,8 @@ netconnection_t *net_new_connection(int fd)
 	nc->record_fd = 0;
 	nc->incoming = 0;
 	nc->fake = 0;
-	nc->remote_address = net_remote_address(fd);
+	nc->protocol_error = 0;
+	net_remote_address(fd, nc->remote_address, sizeof(nc->remote_address));
     }
 
     return nc;
@@ -197,7 +201,8 @@ netconnection_t *net_fake_connection(char *demoname, demo_header *header)
 	nc->fd = fd;
 	nc->record_fd = 0;
 	nc->fake = 1;
-	nc->remote_address = fake_address;
+	nc->protocol_error = 0;
+	snprintf(nc->remote_address, sizeof(nc->remote_address), "%s", fake_address);
     }
 
     return nc;
@@ -230,6 +235,13 @@ int net_input_flush(netconnection_t *nc, nm_frame_t nm)
 	memmove( nc->input.buf, nc->input.buf + nc->input.pos, offset );
 
 
+    if( offset >= NETBUFSIZ ) {
+	/* Buffer full, yet no complete message could be taken from it:
+	   the peer is sending garbage. */
+	nc->protocol_error = 1;
+	return -1;
+    }
+
     recv_size = read( nc->fd, nc->input.buf + offset, NETBUFSIZ - offset);
 
     if( recv_size == 0 )
@@ -254,8 +266,10 @@ int net_input_flush(netconnection_t *nc, nm_frame_t nm)
     nc->input.start = 0;
     nc->input.end = nc->input.size;
 
-    if( nm )
-	net_mark_full_frame(&nc->input, nm);
+    if( nm && net_mark_full_frame(&nc->input, nm) < 0 ) {
+	nc->protocol_error = 1;
+	return -1;
+    }
 
     return 1;
 
@@ -302,8 +316,9 @@ int net_output_flush(netconnection_t *nc)
 
 
 /* Find and mark the first/last complete frame in input buffer,
-   if there is only a partial frame, then set in->frames to -1 */
-static void net_mark_full_frame(netbuf_t *in, nm_frame_t nm)
+   if there is only a partial frame, then set in->frames to -1.
+   Returns -1 if the buffer contains an invalid message type. */
+static int net_mark_full_frame(netbuf_t *in, nm_frame_t nm)
 {
     int start_found;
     int p, type, size;
@@ -312,12 +327,14 @@ static void net_mark_full_frame(netbuf_t *in, nm_frame_t nm)
 
     for( p = in->pos ; p < in->size ; p += size ) {
 	type = (byte)in->buf[p];
-	if( type >= NUM_NETMESSAGES ) {
+	if( type == NETMSG_NONE || type >= NUM_NETMESSAGES ) {
 	    printf("ERROR: Type (%d) out of range!\n", type);
 	    printf("in->pos = %d, in->size = %d, p = %d\n",
 		   in->pos, in->size, p);
-	    in->size = 0;
-	    return;
+	    in->size = in->pos = 0;
+	    in->start = in->end = 0;
+	    in->frames = 0;
+	    return -1;
 	}
 	size = netmsg_table[type].size;
 
@@ -336,9 +353,11 @@ static void net_mark_full_frame(netbuf_t *in, nm_frame_t nm)
 	    in->end = p + size;
 	    in->frames++;
 	    if( nm == NM_FIRST_FRAME )
-		return;
+		return 0;
 	}
     }
+
+    return 0;
 
 }
 
@@ -409,26 +428,34 @@ netmsg net_next_message(netconnection_t *nc, nm_frame_t last_frame)
     for( p = in->pos ; p < in->end ; p += size ) {
 	type = (byte)in->buf[p];
 
-	/* Fixes DoS attack. Added Jan 11 2003 David Lawrence */
-	if( type >= NUM_NETMESSAGES ) {
-	    printf("Net: Unknown message type from client.\n");
+	/* CVE-2002-0431: Never trust the type byte from the network. NONE is
+	   never sent on the wire either. Once we see a bad type the stream
+	   can't be resynchronised, so throw away the input and flag the
+	   connection so the caller can drop it. */
+	if( type == NETMSG_NONE || type >= NUM_NETMESSAGES ) {
+	    printf("Net: Unknown message type %d from %s.\n", type,
+		   nc->remote_address);
+	    nc->protocol_error = 1;
+	    in->pos = in->size = 0;
+	    in->start = in->end = 0;
 	    return msg;
 	}
 
 	size = netmsg_table[type].size;
+
+	/* Partial message: leave it in the buffer, net_input_flush() will
+	   append the rest of it on the next read. */
+	if( in->end - p < size )
+	    break;
+
 	in->pos += size;
 
 	if( p < in->start && netmsg_table[type].frame_constrained )
 	    continue; /* Drop in frame message up till current frame. */
 
-	if( size > 0 && in->end - p >= size ) {
-	    memcpy( &msg, in->buf + p, size );
-	    msg.type = type;
-	    break;
-	}
-
-
-
+	memcpy( &msg, in->buf + p, size );
+	msg.type = type;
+	break;
     }
 
     fromnet(&msg); /* To host byte order */
@@ -458,27 +485,28 @@ int net_message_size(byte type)
 }
 
 
-/* Gets the IP address of the connection then returns the hostname if it can
-   resolve it, otherwise it returns the ip address in ascii dot notation */
-static char *net_remote_address(int fd)
+/* Gets the IP address of the connection then copies the hostname into buf
+   if it can resolve it, otherwise the ip address in ascii dot notation.
+   (Copied because gethostbyaddr()/inet_ntoa() return static storage that
+   later calls overwrite.) */
+static void net_remote_address(int fd, char *buf, size_t len)
 {
     struct sockaddr_in sin;
     struct hostent *hp;
-    int len;
-    
-    len = sizeof(sin);
-    if( getpeername(fd, (struct sockaddr *) &sin, (socklen_t *) &len) == 0 ) {
+    socklen_t sin_len;
+
+    sin_len = sizeof(sin);
+    if( getpeername(fd, (struct sockaddr *) &sin, &sin_len) == 0 ) {
 	hp = gethostbyaddr((char*) &sin.sin_addr.s_addr,
 			   sizeof(sin.sin_addr.s_addr), AF_INET);
-	/* Return hostname, or IP address if we can't resolve hostname */
-	if (hp == NULL)
-	    return (char *)inet_ntoa(sin.sin_addr); /* IP address */
+	/* Hostname, or IP address if we can't resolve hostname */
+	if (hp == NULL || hp->h_name == NULL)
+	    snprintf(buf, len, "%s", inet_ntoa(sin.sin_addr));
 	else
-	    return hp->h_name; /* Hostname */
-
+	    snprintf(buf, len, "%s", hp->h_name);
     } else {
 	perror("getpeername");
-	return NULL;
+	snprintf(buf, len, "unknown");
     }
 
 }

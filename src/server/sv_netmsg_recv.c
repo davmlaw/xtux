@@ -20,6 +20,35 @@ extern game_t game;
 extern int num_entities;
 
 /*
+  Every handler returns 0 normally, or -1 if it removed (freed) the client,
+  in which case cl must not be touched again.
+
+  All message contents come straight off the network, so don't trust them:
+  strings may not be NUL terminated, and messages may arrive in any order
+  (eg KILLME before JOIN, when the client has no entity).
+*/
+
+/* Message sent in a state where it makes no sense */
+static int out_of_order(client_t *cl, char *what)
+{
+    printf("Ignoring %s from \"%s\" (%s) in state %d\n", what, cl->name,
+	   cl->nc->remote_address, (int)cl->status);
+    cl->bad++;
+    return 0;
+}
+
+
+/* Map names must be a plain file in the maps directory */
+static int valid_map_name(const char *name)
+{
+    if( name[0] == '\0' || name[0] == '.' )
+	return 0;
+    if( strchr(name, '/') || strchr(name, '\\') )
+	return 0;
+    return 1;
+}
+
+/*
   FIXME: We really should have a timeout/keepalive system in place for
   clients, and no-ops should be there to say that the clients still active
 */
@@ -47,6 +76,10 @@ int sv_netmsg_recv_version(client_t *cl, netmsg msg)
 int sv_netmsg_recv_textmessage(client_t *cl, netmsg msg)
 {
 
+    if( cl->status < JOINING )
+	return out_of_order(cl, "textmessage");
+
+    msg.textmessage.string[TEXTMESSAGE_STRLEN - 1] = '\0';
     strncpy(msg.textmessage.sender, cl->name, 32);
     printf("%s:%s\n", msg.textmessage.sender, msg.textmessage.string);
     sv_net_send_to_all(msg);
@@ -58,7 +91,7 @@ int sv_netmsg_recv_textmessage(client_t *cl, netmsg msg)
 int sv_netmsg_recv_quit(client_t *cl, netmsg msg)
 {
     sv_net_remove_client(cl);
-    return 0;
+    return -1; /* cl is gone */
 }
 
 
@@ -67,9 +100,16 @@ int sv_netmsg_recv_join(client_t *cl, netmsg msg)
     int change = 0; /* Should we change the current map/game? */
     char buf[NETMSG_STRLEN];
 
+    if( cl->status != CONNECTING )
+	return out_of_order(cl, "join"); /* Already joined */
+
+    msg.join.name[NETMSG_STRLEN - 1] = '\0';
+    msg.join.map_name[NETMSG_STRLEN - 1] = '\0';
+
     server.clients++;
     cl->status = JOINING;
     strncpy(cl->name, msg.join.name, NETMSG_STRLEN);
+    cl->name[NETMSG_STRLEN - 1] = '\0';
     printf("%s attempting to JOIN (%d clients)\n", cl->name, server.clients);
 
     if( msg.join.protocol != NETMSG_PROTOCOL_VERSION ) {
@@ -86,6 +126,13 @@ int sv_netmsg_recv_join(client_t *cl, netmsg msg)
 	sv_netmsg_send_rejection(cl->nc, "Can't have name eq Server");
 	sv_net_remove_client(cl);
 	return -1; /* Client is now removed */
+    }
+
+    if( !valid_map_name(msg.join.map_name) ) {
+	printf("Joining client sent invalid map name\n");
+	sv_netmsg_send_rejection(cl->nc, "Invalid map name");
+	sv_net_remove_client(cl);
+	return -1;
     }
 
     /* Allow changing of server details if newly joining client is
@@ -125,6 +172,11 @@ int sv_netmsg_recv_ready(client_t *cl, netmsg msg)
     if( cl->status == JOINING ) {
 	if( cl->ent == NULL ) {
 	    cl->ent = entity_new( msg.ready.entity_type, 0, 0, 0, 0);
+	    if( cl->ent == NULL ) {
+		sv_netmsg_send_rejection(cl->nc, "Invalid character type");
+		sv_net_remove_client(cl);
+		return -1;
+	    }
 	    cl->ent->controller = CTRL_CLIENT;
 	    cl->ent->name = cl->name;
 	    cl->ent->cl = cl;
@@ -173,6 +225,9 @@ int sv_netmsg_recv_killme(client_t *cl, netmsg msg)
 {
     point useless;
 
+    if( cl->ent == NULL || cl->status < AWAY )
+	return out_of_order(cl, "killme");
+
     if( cl->ent->health > 0 )
 	entity_killed(cl->ent, cl->ent, useless, 0);
 
@@ -183,6 +238,8 @@ int sv_netmsg_recv_killme(client_t *cl, netmsg msg)
 
 int sv_netmsg_recv_query_frags(client_t *cl, netmsg msg)
 {
+    if( cl->status < JOINING )
+	return out_of_order(cl, "query_frags");
     sv_netmsg_send_frags(cl, 0);
     return 0;
 }
